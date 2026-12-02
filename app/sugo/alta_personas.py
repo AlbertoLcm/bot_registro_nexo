@@ -191,7 +191,7 @@ async def registro_alta_persona(
                             await asyncio.sleep(0.5)
 
                         except Exception as e:
-                            return {"status": "error", "message": f"No se confirmó el registro de '{etiqueta_cliente}': {e}. Revisar antes de reintentar."}
+                            _warn(f"Error al insertar manualmente a '{etiqueta_cliente}': {e}. Continuando flujo...")
 
                         # --- PASO 2: Capturar las cuentas específicas SOLO si el cliente se insertó ---
                         if cliente_insertado and cuentas_especificas:
@@ -230,10 +230,10 @@ async def registro_alta_persona(
                                         _ok(f"Cuenta agregada: {cuenta}")
                                         await asyncio.sleep(0.3)
                                     except Exception as e:
-                                        return {"status": "error", "message": f"No se confirmó la cuenta {cuenta}: {e}. Revisar antes de reintentar."}
+                                        _error(f"No pudo registrarse la cuenta {cuenta}: {e}")
 
                             except Exception as e:
-                                return {"status": "error", "message": f"Fallo en cuentas de '{etiqueta_cliente}': {e}"}
+                                _warn(f"Error en el subflujo de cuentas para '{etiqueta_cliente}': {e}")
 
                             finally:
                                 if en_pantalla_cuentas:
@@ -242,7 +242,10 @@ async def registro_alta_persona(
                                             await page.evaluate("regresar()")
                                     except Exception as e:
                                         _error(f"No se pudo regresar de la pantalla de cuentas: {e}")
-                                        raise RuntimeError(f"Fallo al regresar de la pantalla de cuentas: {e}") from e
+                                        return {
+                                            "status": "error",
+                                            "message": f"Fallo crítico al regresar de la pantalla de cuentas: {e}",
+                                        }
 
                     # --- CONDICIONAL: Sin nombre, búsqueda inversa por cuenta/tarjeta/contrato ---
                     else:
@@ -282,14 +285,8 @@ async def registro_alta_persona(
                                         )
 
                                         # 2da navegación: Agregar persona con anadePer()
-                                        try:
-                                            async with page.expect_navigation(timeout=10_000):
-                                                await page.evaluate("anadePer()")
-                                        except Exception as exc:
-                                            return {
-                                                "status": "error",
-                                                "message": f"No se confirmó el registro para {cuenta}: {exc}. Revisar antes de reintentar.",
-                                            }
+                                        async with page.expect_navigation(timeout=10_000):
+                                            await page.evaluate("anadePer()")
 
                                         _ok(f"Registro agregado exitosamente como {nombre_metodo}: {cuenta}")
                                         localizado = True
@@ -315,12 +312,9 @@ async def registro_alta_persona(
                                             )
 
                                 if not localizado:
-                                    return {"status": "error", "message": f"No se pudo localizar '{cuenta}' en ninguno de los 3 métodos."}
+                                    _warn(f"No se pudo localizar '{cuenta}' en ninguno de los 3 métodos.")
 
                                 await asyncio.sleep(1)
-
-                        else:
-                            return {"status": "error", "message": f"Cliente {numero_cliente} sin nombre ni cuentas para registrar."}
 
             # VALIDACIÓN FINAL (RESPALDO)
             if not algun_registro_insertado:

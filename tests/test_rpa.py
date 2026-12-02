@@ -172,27 +172,34 @@ class FlujoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "error")
         page.goto.assert_not_awaited()
 
-    async def test_fallo_real_de_insercion_no_guarda_personas(self):
+    async def test_fallo_de_insercion_intenta_registro_por_defecto(self):
         page = self.pagina_formulario("anadePer()")
         with patch("app.sugo.alta_personas.asyncio.sleep", new_callable=AsyncMock):
             result = await registro_alta_persona(page, folio_sugo="123", instrucciones_oficio="",
                                                  tipo_operacion=["analisis"],
                                                  clientes_objetivo=[{"tipo_persona": "moral", "nombre": "Prueba"}])
         self.assertEqual(result["status"], "error")
-        self.assertIn("No se confirmó el registro", result["message"])
+        self.assertIn("No se pudo insertar el cliente por defecto", result["message"])
+        self.assertEqual(sum(c.args[0] == "anadePer()" for c in page.evaluate.call_args_list), 2)
         self.assertNotIn("#btnGuardar2", [c.args[0] for c in page.locator.call_args_list])
 
-    async def test_fallo_real_de_cuenta_no_guarda_personas(self):
+    async def test_fallo_de_cuenta_continua_y_guarda_personas(self):
         page = self.pagina_formulario("validarRegistro()")
+        async def confirmar_guardado():
+            if page.on.called:
+                dialog = MagicMock(message="Guardado correctamente")
+                dialog.accept = AsyncMock()
+                await page.on.call_args.args[1](dialog)
+
+        page.locator.return_value.click.side_effect = confirmar_guardado
         with patch("app.sugo.alta_personas.asyncio.sleep", new_callable=AsyncMock):
             result = await registro_alta_persona(page, folio_sugo="123", instrucciones_oficio="",
                                                  tipo_operacion=["analisis"],
                                                  clientes_objetivo=[{"tipo_persona": "moral", "nombre": "Prueba", "cuentas_especificas": ["123"]}])
-        self.assertEqual(result["status"], "error")
-        self.assertIn("No se confirmó la cuenta", result["message"])
-        self.assertNotIn("#btnGuardar2", [c.args[0] for c in page.locator.call_args_list])
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("#btnGuardar2", [c.args[0] for c in page.locator.call_args_list])
 
-    async def test_busqueda_inversa_no_repite_insercion_sin_confirmar(self):
+    async def test_busqueda_inversa_agota_metodos_y_usa_registro_por_defecto(self):
         page = self.pagina_formulario("anadePer()")
         with patch("app.sugo.alta_personas.asyncio.sleep", new_callable=AsyncMock):
             result = await registro_alta_persona(page, folio_sugo="123", instrucciones_oficio="",
@@ -200,7 +207,8 @@ class FlujoTests(unittest.IsolatedAsyncioTestCase):
                                                  clientes_objetivo=[{"cuentas_especificas": ["123"]}])
         self.assertEqual(result["status"], "error")
         inserciones = [c for c in page.evaluate.call_args_list if c.args[0] == "anadePer()"]
-        self.assertEqual(len(inserciones), 1)
+        self.assertEqual(len(inserciones), 4)
+        self.assertIn("No se pudo insertar el cliente por defecto", result["message"])
         self.assertNotIn("#btnGuardar2", [c.args[0] for c in page.locator.call_args_list])
 
     async def test_selector_no_elige_opcion_para_valor_vacio(self):
