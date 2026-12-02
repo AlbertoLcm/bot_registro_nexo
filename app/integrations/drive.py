@@ -1,6 +1,7 @@
 """Descarga de documentos desde Google Drive usando Playwright."""
 import asyncio
 import os
+from pathlib import Path
 from playwright.async_api import Page
 
 
@@ -14,6 +15,8 @@ async def descargar_archivo(
     contexto = None
     paginas_temporales = []
     try:
+        if not isinstance(url_archivo, str) or not url_archivo.strip():
+            raise ValueError("Falta la URL del archivo de Drive.")
         os.makedirs(carpeta_destino, exist_ok=True)
 
         await page_drive.goto(url_archivo, wait_until="domcontentloaded", timeout=80_000)
@@ -47,14 +50,16 @@ async def descargar_archivo(
         await boton.click(timeout=20_000)
 
         download = await asyncio.wait_for(descarga_futura, timeout=80)
-        nombre_original = download.suggested_filename
+        nombre_original = Path(download.suggested_filename.replace("\\", "/")).name
+        if nombre_original in {"", ".", ".."}:
+            raise ValueError("Drive no proporcionó un nombre de archivo válido.")
         ruta_completa = os.path.join(carpeta_destino, nombre_original)
 
         await download.save_as(ruta_completa)
 
         return {
             "status": "ok",
-            "message": "Se cargo exitosamente el oficio en SUGO.",
+            "message": "Archivo descargado correctamente desde Drive.",
             "ruta": ruta_completa
         }
 

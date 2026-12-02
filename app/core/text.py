@@ -16,7 +16,14 @@ def normalizar_texto(texto: str) -> str:
 
 
 def calcular_plazo_dias(plazo: dict, dias_default: int = 3) -> int:
-    cantidad = (plazo.get("cantidad", 0) or 0)
+    if not isinstance(plazo, dict):
+        raise ValueError("El plazo debe ser un objeto con cantidad y unidad.")
+    try:
+        cantidad = float(plazo.get("cantidad", 0) or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("La cantidad del plazo debe ser numérica.") from exc
+    if not math.isfinite(cantidad) or cantidad < 0:
+        raise ValueError("La cantidad del plazo debe ser finita y no negativa.")
     unidad = normalizar_texto(plazo.get("unidad", ""))
 
     if "hora" in unidad:
@@ -26,6 +33,20 @@ def calcular_plazo_dias(plazo: dict, dias_default: int = 3) -> int:
         return max(1, int(cantidad))
 
     return dias_default
+
+
+def normalizar_operaciones(value) -> list[str]:
+    """Acepta el clasificador actual (arreglo) y el formato histórico separado por comas."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return ["analisis"]
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, list) or any(not isinstance(op, str) for op in value):
+        raise ValueError("tipo_operacion debe ser una cadena o un arreglo de cadenas.")
+    opciones = list(dict.fromkeys(normalizar_texto(op) for op in value))
+    if any(op not in {"juridico", "aseguramiento", "analisis"} for op in opciones):
+        raise ValueError(f"Tipo de operación desconocido: {value!r}")
+    return opciones
 
 
 def estandarizar_fechas(fecha):
