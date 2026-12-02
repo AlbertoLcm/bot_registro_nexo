@@ -41,7 +41,7 @@ async def registro_alta_persona(
     *,
     folio_sugo: str,
     instrucciones_oficio: str,
-    tipo_operacion: str | list[str],
+    tipo_operacion: str,
     clientes_objetivo: list[dict],
 ):
     try:
