@@ -17,16 +17,18 @@ async def select_best_option(page: Page, selector: str, value_to_match: str, nav
         text = re.sub(r'\s+', ' ', text)
         return text.lower().strip()
     
-    opciones = await page.evaluate(f"""
-        Array.from(document.querySelectorAll('{selector} option'))
+    opciones = await page.evaluate("""selector =>
+        Array.from(document.querySelectorAll(selector + ' option'))
             .map(o => o.label)
             .filter(label => label.trim() !== "")
-    """)
+    """, selector)
 
     if not opciones:
         raise ValueError(f"No se encontraron opciones para el selector '{selector}'")
 
     search_value_norm = normalize_text(value_to_match)
+    if not search_value_norm:
+        raise ValueError(f"Valor vacío para el selector '{selector}'.")
     
     coincidencias_exactas = [
         opcion for opcion in opciones if normalize_text(opcion) == search_value_norm

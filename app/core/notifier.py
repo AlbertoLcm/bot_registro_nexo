@@ -1,7 +1,6 @@
 """ Notificador de finalización de procesos y errores. """
 import platform
 import subprocess
-from plyer import notification
 
 def notificar_fin_rpa(titulo, mensaje, exito=True, usar_voz_mac=True):
     sistema = platform.system()
@@ -26,6 +25,7 @@ def notificar_fin_rpa(titulo, mensaje, exito=True, usar_voz_mac=True):
 
     if sistema == "Windows":
         try:
+            from plyer import notification
             notification.notify(
                 title=titulo,
                 message=mensaje,
@@ -40,5 +40,10 @@ def notificar_fin_rpa(titulo, mensaje, exito=True, usar_voz_mac=True):
             cmd = ["terminal-notifier", "-title", titulo, "-message", mensaje]
             subprocess.run(cmd, check=True)
         except Exception:
-            script_mac = f'display notification "{mensaje}" with title "{titulo}"'
-            subprocess.run(["osascript", "-e", script_mac], check=False)
+            try:
+                def escapar(valor):
+                    return str(valor).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("\r", " ")
+                script_mac = f'display notification "{escapar(mensaje)}" with title "{escapar(titulo)}"'
+                subprocess.run(["osascript", "-e", script_mac], check=False)
+            except Exception as exc:
+                print(f"No se pudo mostrar la notificación: {exc}")

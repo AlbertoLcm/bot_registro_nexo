@@ -1,5 +1,6 @@
 """Finalización de la captura de un oficio en SUGO."""
 import asyncio
+import re
 from playwright.async_api import Page
 from app.config import URL_FINALIZAR_CAPTURA
 from app.core.logging import _error, _info, _log_indent, _ok, _subsection, _warn
@@ -33,7 +34,7 @@ async def registro_finalizar_captura(page: Page, folio_sugo: str):
             # Buscamos la fila que realmente contenga el folio para no finalizar uno equivocado
             fila_folio = (
                 page.locator("tr")
-                .filter(has_text=folio_limpio)
+                .filter(has=page.locator("td").filter(has_text=re.compile(r"^\s*" + re.escape(folio_limpio) + r"\s*$")))
                 .filter(has=page.locator("input[id^='checks']"))
                 .last
             )

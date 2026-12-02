@@ -1,5 +1,6 @@
 """Carga del documento de oficio al repositorio de SUGO."""
 import asyncio
+import re
 from pathlib import Path
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
 from app.config import URL_SUGO_ESTATUS
@@ -59,7 +60,7 @@ async def cargar_oficio_sugo(
 
             fila_folio = (
                 page.locator("#tablaResultados tr")
-                .filter(has_text=folio_limpio)
+                .filter(has=page.locator("td").filter(has_text=re.compile(r"^\s*" + re.escape(folio_limpio) + r"\s*$")))
                 .filter(has=page.locator("input[name='Tipo'][type='radio']"))
                 .first
             )
@@ -122,16 +123,11 @@ async def cargar_oficio_sugo(
             await input_file0.wait_for(state="visible", timeout=10_000)
             await input_file0.set_input_files(file_oficio)
 
-            await pagina_upload.locator("input[type='submit']").click()
-
-            try:
-                await pagina_upload.wait_for_event("close", timeout=90_000)
-            except PlaywrightTimeoutError:
-                _error("La ventana de carga no se cerró tras 90s; la subida pudo haber fallado.")
-                return {
-                    "status": "error",
-                    "message": "Tiempo de espera agotado al subir el archivo en IMAX.",
-                }
+            _info("Esperando a que IMAX cierre la ventana de carga, sin límite de tiempo.")
+            # timeout=0 desactiva el límite de Playwright. Escuchar antes del envío
+            # permite detectar también el cierre inmediato de la ventana.
+            async with pagina_upload.expect_event("close", timeout=0):
+                await pagina_upload.locator("input[type='submit']").click(timeout=0)
 
             _ok("Oficio cargado exitosamente en el repositorio de SUGO.")
             return {

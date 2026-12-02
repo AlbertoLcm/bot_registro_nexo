@@ -1,6 +1,8 @@
 """Lectura y escritura de oficios, con progreso reanudable."""
 import ast
 import json
+import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -16,8 +18,10 @@ from app.core.logging import _info, _ok, _warn
 
 def _parse_clientes_objetivo(value):
     if isinstance(value, list):
+        if any(not isinstance(cliente, dict) for cliente in value):
+            raise ValueError("Cada cliente objetivo debe ser un objeto.")
         return value
-    if pd.isnull(value):
+    if value is None or (not isinstance(value, (dict, tuple)) and pd.api.types.is_scalar(value) and pd.isnull(value)):
         return []
     if isinstance(value, str):
         value = value.strip()
@@ -29,14 +33,18 @@ def _parse_clientes_objetivo(value):
             try:
                 parsed = ast.literal_eval(value)
             except (ValueError, SyntaxError):
-                return []
-        return parsed if isinstance(parsed, list) else []
-    return []
+                raise ValueError("clientes_objetivo contiene una lista inválida.")
+        if isinstance(parsed, list):
+            return _parse_clientes_objetivo(parsed)
+    raise ValueError("clientes_objetivo debe ser un arreglo de objetos.")
 
 
 def asegurar_ids_progreso(df: pd.DataFrame) -> pd.DataFrame:
     """Asigna un identificador estable por ocurrencia para no mezclar duplicados."""
     if PROGRESS_ID_COLUMN in df.columns:
+        ids = df[PROGRESS_ID_COLUMN]
+        if ids.isna().any() or ids.astype(str).str.strip().eq("").any() or ids.duplicated().any():
+            raise ValueError("Los identificadores de progreso deben ser únicos y no vacíos.")
         return df
 
     oficio = df.get("oficio_autoridad", pd.Series("", index=df.index)).fillna("").astype(str)
@@ -55,7 +63,14 @@ def guardar_progreso(df: pd.DataFrame) -> None:
             lambda value: json.dumps(_parse_clientes_objetivo(value), ensure_ascii=False)
         )
 
-    df_guardado.to_csv(TEMP_FILE, index=False, encoding="utf-8-sig")
+    # Reemplazar solamente después de completar la escritura conserva el último checkpoint.
+    with tempfile.NamedTemporaryFile(dir=TEMP_FILE.parent, suffix=".csv", delete=False) as tmp:
+        ruta_temporal = Path(tmp.name)
+    try:
+        df_guardado.to_csv(ruta_temporal, index=False, encoding="utf-8-sig")
+        os.replace(ruta_temporal, TEMP_FILE)
+    finally:
+        ruta_temporal.unlink(missing_ok=True)
 
 
 def cargar_oficios(ruta_json: Optional[Path] = None) -> pd.DataFrame:
@@ -71,12 +86,15 @@ def cargar_oficios(ruta_json: Optional[Path] = None) -> pd.DataFrame:
 
     if not isinstance(registros, list):
         raise ValueError("El archivo JSON debe contener una lista de registros.")
+    if any(not isinstance(registro, dict) for registro in registros):
+        raise ValueError("Cada registro del JSON debe ser un objeto.")
 
     df = pd.DataFrame(registros)
     asegurar_ids_progreso(df)
     for column in PROGRESS_COLUMNS:
         if column not in df.columns:
             df[column] = ""
+        df[column] = df[column].fillna("").astype(str)
 
     if "clientes_objetivo" not in df.columns:
         df["clientes_objetivo"] = [[] for _ in range(len(df))]

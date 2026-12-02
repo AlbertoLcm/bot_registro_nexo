@@ -16,7 +16,7 @@ from app.core.notifier import notificar_fin_rpa
 from app.core.credentials import cargar_credenciales_sugo
 from app.core.logging import _LOG_INDENT, _section, _info, _ok, _warn, _error
 from app.core.progress import cargar_oficios, guardar_progreso, marcar_progreso
-from app.core.text import calcular_plazo_dias, estandarizar_fechas
+from app.core.text import calcular_plazo_dias, normalizar_operaciones
 from app.integrations.browser import load_page_drive, load_page_sugo
 from app.integrations.drive import descargar_archivo
 from app.sugo.alta_oficio import registro_alta_oficio
@@ -40,7 +40,10 @@ async def procesar_oficio(
     worker_id: int,
 ) -> None:
     """Procesa un oficio y persiste cada fase de forma segura entre workers."""
-    data_oficio = row.to_dict()
+    data_oficio = {
+        key: None if pd.api.types.is_scalar(value) and pd.isna(value) else value
+        for key, value in row.to_dict().items()
+    }
 
     oficio_autoridad         = str(data_oficio.get("oficio_autoridad") or "").strip()
     expediente_autoridad     = str(data_oficio.get("expediente_autoridad") or "").strip()
@@ -54,10 +57,9 @@ async def procesar_oficio(
     subautoridad_abreviada   = str(data_oficio.get("subautoridad_abreviada") or "").strip()
     oficio_subautoridad      = str(data_oficio.get("oficio_subautoridad") or "").strip()
     expediente_subautoridad  = str(data_oficio.get("expediente_subautoridad") or "").strip()
-    fecha_recepcion_original = str(data_oficio.get("fecha_recepcion") or "").strip()
     abogado_solicitante      = str(data_oficio.get("abogado_solicitante") or "").strip().upper()
     empresa                  = str(data_oficio.get("empresa") or "").strip()
-    tipo_operacion           = str(data_oficio.get("tipo_operacion") or "").strip()
+    tipo_operacion           = normalizar_operaciones(data_oficio.get("tipo_operacion"))
     file_name                = str(data_oficio.get("name_file") or data_oficio.get("nombre_archivo") or "").strip()
     file_url                 = str(data_oficio.get("url_archivo") or "").strip()
     clientes_objetivo        = data_oficio.get("clientes_objetivo") or []
@@ -73,7 +75,6 @@ async def procesar_oficio(
     _info(f"[W{worker_id}] Origen: {origen_folio} | Tipo: {tipo_oficio}")
 
     # =============== Estandarización y limpieza de datos del oficio ===============
-    # fecha_recepcion = estandarizar_fechas(fecha_recepcion_original)
     # NO USAMOS LA FECHA ORIGINAL POR REGLAS DE NEGOCIO; SIEMPRE SE USARÁ LA FECHA ACTUAL PARA EL REGISTRO EN SUGO
     fecha_recepcion = ""
 
@@ -89,19 +90,25 @@ async def procesar_oficio(
         expediente_autoridad = f"S/N-{timestamp}"
     plazo_dias = calcular_plazo_dias(plazo)
 
-    if tipo_oficio == "JUDICIAL":
+    if tipo_oficio.upper() == "JUDICIAL":
         autoridad = "TRIBUNAL SUPERIOR DE JUSTICIA"
         autoridad_especifica = ""
 
-    if not tipo_operacion:
-        _warn(f"[W{worker_id}] Tipo de operación vacío. Se asignará 'ANALISIS' por defecto.")
-        tipo_operacion = "insumos"
     # ==============================================================================
 
     if fase == "archivo_cargado":
         async with df_lock:
             marcar_progreso(df, idx, "ok", "Oficio ya cargado en SUGO.", folio_sugo, fase)
         return
+
+    fases_validas = {"", "pendiente", "oficio_alta", "personas_alta", "captura_finalizada"}
+    if fase not in fases_validas or (fase in {"oficio_alta", "personas_alta", "captura_finalizada"} and not folio_sugo):
+        raise ValueError(
+            f"Progreso inconsistente o captura sin confirmar ({fase}). "
+            "Revisar SUGO y ajustar folio/fase antes de reintentar para evitar duplicados."
+        )
+    if not file_url:
+        raise ValueError("Falta url_archivo; no se iniciará el registro sin documento de origen.")
 
     # Limpiar archivos previos del directorio exclusivo de este worker
     for f_old in dir_descarga_worker.glob("*"):
@@ -120,7 +127,7 @@ async def procesar_oficio(
         # --- FASE 1: ALTA DE OFICIO ---
         if not folio_sugo:
             async with df_lock:
-                marcar_progreso(df, idx, "procesando", "Iniciando alta de oficio", fase="pendiente")
+                marcar_progreso(df, idx, "procesando", "Iniciando alta de oficio", fase="alta_en_proceso")
 
             results_alta = await registro_alta_oficio(
                 page=page_sugo,
@@ -145,7 +152,7 @@ async def procesar_oficio(
                 mensaje = results_alta.get("message", "Error en alta de oficio")
                 _error(f"[W{worker_id}] {mensaje}")
                 async with df_lock:
-                    marcar_progreso(df, idx, "error", mensaje, fase="pendiente")
+                    marcar_progreso(df, idx, "error", mensaje, fase="alta_en_proceso")
                 return
 
             folio_sugo = results_alta["folio_sugo"]
@@ -160,6 +167,10 @@ async def procesar_oficio(
 
         # --- FASE 2: ALTA DE PERSONAS ---
         if fase not in {"personas_alta", "captura_finalizada"}:
+            # Una interrupción puede dejar personas insertadas en SUGO sin confirmación local.
+            fase = "personas_en_proceso"
+            async with df_lock:
+                marcar_progreso(df, idx, "procesando", "Iniciando alta de personas", folio_sugo, fase)
             results_clientes = await registro_alta_persona(
                 page=page_sugo,
                 folio_sugo=folio_sugo,
@@ -227,10 +238,10 @@ async def procesar_oficio(
     finally:
         if not tarea_descarga.done():
             tarea_descarga.cancel()
-            try:
-                await tarea_descarga
-            except (asyncio.CancelledError, Exception):
-                pass
+        try:
+            await tarea_descarga
+        except (asyncio.CancelledError, Exception):
+            pass
 
 
 async def consumir_cola_worker(
@@ -303,8 +314,11 @@ async def preparar_contexto_secundario(
     context = await browser.new_context()
 
     try:
-        # Inyectamos todas las cookies de Google Drive recién validadas en el Worker 1
-        await context.add_cookies(cookies_drive)
+        # Heredar Drive sin compartir la sesión SUGO entre workers.
+        await context.add_cookies([
+            cookie for cookie in cookies_drive
+            if "intranet.com.mx" not in cookie.get("domain", "")
+        ])
 
         page_drive = await context.new_page()
         await page_drive.goto(URL_GOOGLE_DRIVE, timeout=30_000)
@@ -345,11 +359,8 @@ async def orchestrator(df: pd.DataFrame, modo_oculto: bool):
         DIR_ARCHIVOS.mkdir(parents=True, exist_ok=True)
         DIST_DIR.mkdir(parents=True, exist_ok=True)
 
-        user, password = cargar_credenciales_sugo()
-        _ok("Credenciales SUGO cargadas.")
-
         df[PROGRESS_STATUS_COLUMN] = df[PROGRESS_STATUS_COLUMN].fillna("").astype(str)
-        pending_folios = df[df[PROGRESS_STATUS_COLUMN].str.lower() != "ok"]
+        pending_folios = df[df[PROGRESS_STATUS_COLUMN].str.strip().str.lower() != "ok"]
         total_pending = len(pending_folios)
         _info(f"Oficios pendientes: {total_pending} de {len(df)}.")
 
@@ -358,6 +369,9 @@ async def orchestrator(df: pd.DataFrame, modo_oculto: bool):
             guardar_progreso(df)
             mensaje_notificacion = "No había oficios pendientes por procesar."
             return
+
+        user, password = cargar_credenciales_sugo()
+        _ok("Credenciales SUGO cargadas.")
 
         async with async_playwright() as p:
             context_principal = None
@@ -403,7 +417,7 @@ async def orchestrator(df: pd.DataFrame, modo_oculto: bool):
                 estado_workers = {"procesados": 0}
 
                 tareas_workers = [
-                    consumir_cola_worker(
+                    dict(
                         worker_id=1,
                         cola=cola,
                         df=df,
@@ -429,7 +443,7 @@ async def orchestrator(df: pd.DataFrame, modo_oculto: bool):
                     if ctx_sec and page_sugo_sec and page_drive_sec:
                         contextos_secundarios.append(ctx_sec)
                         tareas_workers.append(
-                            consumir_cola_worker(
+                            dict(
                                 worker_id=w_id,
                                 cola=cola,
                                 df=df,
@@ -444,11 +458,18 @@ async def orchestrator(df: pd.DataFrame, modo_oculto: bool):
                         _warn(f"No se pudo levantar el Worker {w_id}; el Worker 1 procesará toda la carga.")
 
                 # 4. EJECUTAR AMBOS WORKERS EN PARALELO
-                await asyncio.gather(*tareas_workers)
+                resultados_workers = await asyncio.gather(
+                    *(consumir_cola_worker(**parametros) for parametros in tareas_workers),
+                    return_exceptions=True,
+                )
+                for resultado in resultados_workers:
+                    if isinstance(resultado, BaseException):
+                        raise RuntimeError(f"Un worker no pudo completar su cola: {resultado}") from resultado
 
             except Exception as exc:
                 _error(f"Error al procesar el lote: {exc}")
                 exito_global = False
+                mensaje_notificacion = f"Error al procesar el lote: {str(exc)[:100]}"
             finally:
                 guardar_progreso(df)
                 _LOG_INDENT.set(0)
@@ -471,13 +492,15 @@ async def orchestrator(df: pd.DataFrame, modo_oculto: bool):
                         pass
 
         # Calcular resumen final de oficios para la notificación
-        completados = (df[PROGRESS_STATUS_COLUMN].str.lower() == "ok").sum()
-        errores = (df[PROGRESS_STATUS_COLUMN].str.lower() == "error").sum()
+        estados = df[PROGRESS_STATUS_COLUMN].str.strip().str.lower()
+        completados = (estados == "ok").sum()
+        errores = (estados == "error").sum()
 
-        if errores > 0:
+        pendientes = len(df) - completados - errores
+        if errores > 0 or pendientes > 0:
             exito_global = False
-            mensaje_notificacion = f"Finalizado con {errores} error(es) y {completados} completados."
-        else:
+            mensaje_notificacion = f"Finalizado con {errores} error(es), {pendientes} pendientes y {completados} completados."
+        elif exito_global:
             mensaje_notificacion = f"Se completaron los {completados} oficios correctamente."
 
     except Exception as e:

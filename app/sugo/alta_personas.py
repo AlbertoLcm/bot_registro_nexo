@@ -5,7 +5,7 @@ import unicodedata
 from playwright.async_api import Page
 from app.config import URL_ALTA_PERSONA
 from app.core.logging import _error, _info, _log_indent, _ok, _subsection, _warn
-from app.core.text import limpiar_texto, normalizar_texto
+from app.core.text import normalizar_operaciones, normalizar_texto
 
 
 def limpiar_nombre(texto: str, estricto: bool = True) -> str:
@@ -45,6 +45,9 @@ async def registro_alta_persona(
     clientes_objetivo: list[dict],
 ):
     try:
+        opciones = normalizar_operaciones(tipo_operacion)
+        if not isinstance(clientes_objetivo, list) or any(not isinstance(c, dict) for c in clientes_objetivo):
+            raise ValueError("clientes_objetivo debe ser un arreglo de objetos.")
         _subsection("Instrucciones y personas", f"Folio SUGO: {folio_sugo}")
         with _log_indent():
             _info("Abriendo formulario de alta de personas.")
@@ -58,20 +61,25 @@ async def registro_alta_persona(
             await page.evaluate("buscar()")
 
             await page.locator("#tablaResultados").wait_for(state="visible", timeout=50_000)
-            radio_btn = page.locator(
-                f"#tablaResultados input[type='radio'][onclick*='{folio_sugo}']"
-            ).first
+            fila = page.locator("#tablaResultados tr").filter(
+                has=page.locator("td").filter(
+                    has_text=re.compile(r"^\s*" + re.escape(folio_sugo) + r"\s*$")
+                )
+            )
+            radio_btn = fila.locator("input[type='radio']").first
 
-            if await radio_btn.count() > 0:
-                async with page.expect_navigation(wait_until="domcontentloaded", timeout=15000):
-                    await radio_btn.click()
-                _ok("Oficio localizado y seleccionado.")
-            else:
+            try:
+                await radio_btn.wait_for(state="visible", timeout=10_000)
+            except Exception:
                 _error(f"El folio '{folio_sugo}' no se encontró en la tabla.")
                 return {
                     "status": "error",
                     "message": f"El folio '{folio_sugo}' no se encontró en la tabla.",
                 }
+
+            async with page.expect_navigation(wait_until="domcontentloaded", timeout=15_000):
+                await radio_btn.click()
+            _ok("Oficio localizado y seleccionado.")
 
             _info("Capturando instrucciones del oficio.")
             await page.locator("#Observaciones").fill("")
@@ -80,11 +88,12 @@ async def registro_alta_persona(
             await asyncio.sleep(0.5)
             await page.locator("#btnGuardar").wait_for(state="visible")
             await page.locator("#btnGuardar").click()
+            await asyncio.sleep(0.5)
             _ok("Instrucciones guardadas.")
 
             if not clientes_objetivo:
                 _info("Lista de clientes objetivo vacía. Agregando registro por defecto (No detectado).")
-                clientes_objetivo = [{"tipo_persona": "moral", "nombre": "SN"}]
+                clientes_objetivo = [{"tipo_persona": "moral", "nombre": "No detectado"}]
 
             _info(f"Clientes objetivo a procesar: {len(clientes_objetivo)}")
 
@@ -107,7 +116,6 @@ async def registro_alta_persona(
                     for cuenta in cuentas_raw
                     if cuenta is not None and str(cuenta).strip() != ""
                 ]
-                # Filtramos posibles cadenas vacías tras limpiar caracteres
                 cuentas_especificas = [c for c in cuentas_especificas if c]
 
                 _subsection(f"Cliente {numero_cliente}/{len(clientes_objetivo)}", etiqueta_cliente)
@@ -173,7 +181,7 @@ async def registro_alta_persona(
 
                             await asyncio.sleep(0.5)
 
-                            async with page.expect_navigation(timeout=10000):
+                            async with page.expect_navigation(timeout=10_000):
                                 await page.evaluate("anadePer()")
 
                             _ok(f"Cliente agregado: {etiqueta_cliente}")
@@ -187,16 +195,18 @@ async def registro_alta_persona(
 
                         # --- PASO 2: Capturar las cuentas específicas SOLO si el cliente se insertó ---
                         if cliente_insertado and cuentas_especificas:
+                            en_pantalla_cuentas = False
                             try:
                                 selector_clientes = f"#radio1{indice_cliente_actual}"
                                 checkbox_cliente = page.locator(selector_clientes)
-                                await checkbox_cliente.wait_for(state="visible", timeout=10000)
+                                await checkbox_cliente.wait_for(state="visible", timeout=10_000)
                                 await checkbox_cliente.click()
                                 await asyncio.sleep(0.5)
 
                                 await page.wait_for_selector("#btnAgregarC")
-                                async with page.expect_navigation(timeout=10000):
+                                async with page.expect_navigation(timeout=10_000):
                                     await page.evaluate("agregaCtas()")
+                                en_pantalla_cuentas = True
 
                                 for count_cuenta, cuenta in enumerate(cuentas_especificas, start=1):
                                     _subsection(f"Cuenta {count_cuenta}/{len(cuentas_especificas)}")
@@ -214,7 +224,7 @@ async def registro_alta_persona(
                                         )
                                         await asyncio.sleep(0.3)
 
-                                        async with page.expect_navigation(timeout=10000):
+                                        async with page.expect_navigation(timeout=10_000):
                                             await page.evaluate("validarRegistro()")
 
                                         _ok(f"Cuenta agregada: {cuenta}")
@@ -222,11 +232,20 @@ async def registro_alta_persona(
                                     except Exception as e:
                                         _error(f"No pudo registrarse la cuenta {cuenta}: {e}")
 
-                                async with page.expect_navigation(timeout=10000):
-                                    await page.evaluate("regresar()")
-
                             except Exception as e:
                                 _warn(f"Error en el subflujo de cuentas para '{etiqueta_cliente}': {e}")
+
+                            finally:
+                                if en_pantalla_cuentas:
+                                    try:
+                                        async with page.expect_navigation(timeout=10_000):
+                                            await page.evaluate("regresar()")
+                                    except Exception as e:
+                                        _error(f"No se pudo regresar de la pantalla de cuentas: {e}")
+                                        return {
+                                            "status": "error",
+                                            "message": f"Fallo crítico al regresar de la pantalla de cuentas: {e}",
+                                        }
 
                     # --- CONDICIONAL: Sin nombre, búsqueda inversa por cuenta/tarjeta/contrato ---
                     else:
@@ -256,17 +275,17 @@ async def registro_alta_persona(
                                         await campo_input.press_sequentially(cuenta)
 
                                         # 1ra navegación: Búsqueda con noMenor()
-                                        async with page.expect_navigation(timeout=10000):
+                                        async with page.expect_navigation(timeout=10_000):
                                             await page.evaluate("noMenor()")
 
                                         # Verificar si el sistema pobló los campos tras la búsqueda
                                         await page.wait_for_function(
                                             "() => (document.getElementById('razonS')?.value.trim() || '') !== '' || (document.getElementById('nombreC')?.value.trim() || '') !== ''",
-                                            timeout=5000,
+                                            timeout=5_000,
                                         )
 
                                         # 2da navegación: Agregar persona con anadePer()
-                                        async with page.expect_navigation(timeout=10000):
+                                        async with page.expect_navigation(timeout=10_000):
                                             await page.evaluate("anadePer()")
 
                                         _ok(f"Registro agregado exitosamente como {nombre_metodo}: {cuenta}")
@@ -278,12 +297,12 @@ async def registro_alta_persona(
                                     except Exception:
                                         texto_error_sistema = "No se detectó el mensaje de éxito (Timeout)"
                                         try:
-                                            await page.wait_for_selector("#BTACEPTAR", timeout=5000)
+                                            await page.wait_for_selector("#BTACEPTAR", timeout=5_000)
                                             texto_error_sistema = await page.locator(
                                                 ".TextoAlerta .txtAlertArqVN"
                                             ).inner_text()
 
-                                            async with page.expect_navigation(timeout=10000):
+                                            async with page.expect_navigation(timeout=10_000):
                                                 await page.click("#BTACEPTAR")
                                         except Exception:
                                             pass
@@ -307,8 +326,10 @@ async def registro_alta_persona(
                     await page.locator("#razonS").fill("")
                     await page.locator("#razonS").press_sequentially("No detectado")
                     await asyncio.sleep(0.5)
+                    await page.locator("#rfc").fill("")
+                    await asyncio.sleep(0.5)
 
-                    async with page.expect_navigation(timeout=10000):
+                    async with page.expect_navigation(timeout=10_000):
                         await page.evaluate("anadePer()")
 
                     _ok("Registro por defecto ('No detectado') agregado exitosamente.")
@@ -318,24 +339,30 @@ async def registro_alta_persona(
                         "message": f"Fallo crítico: No se pudo insertar el cliente por defecto ('No detectado'): {e}",
                     }
 
-            tipo_operacion_limpio = limpiar_texto(tipo_operacion)
+            # SELECCIÓN DE TIPO DE OPERACIÓN (siempre se ejecuta)
             _info("Seleccionando tipo de operación.")
 
-            if "informe" in tipo_operacion_limpio and "juridico" in tipo_operacion_limpio:
-                _info("Tipo de operación detectado: informe jurídico.")
-                await page.locator("#chJuridico").click()
-            elif "aseg" in tipo_operacion_limpio and "insumos" in tipo_operacion_limpio:
-                _info("Tipo de operación detectado: Aseguramientos con insumos.")
-                await page.locator("#chAseguramiento").click()
-                await page.locator("#chAnalisis").click()
-            elif "informe" in tipo_operacion_limpio or "insumos" in tipo_operacion_limpio:
-                _info("Tipo de operación detectado: informe de insumos / insumos.")
-                await page.locator("#chAnalisis").click()
-            elif "aseg" in tipo_operacion_limpio:
-                _info("Tipo de operación detectado: Aseguramientos.")
-                await page.locator("#chAseguramiento").click()
+            SELECTORES = {
+                "juridico": "#chJuridico",
+                "aseguramiento": "#chAseguramiento",
+                "analisis": "#chAnalisis",
+            }
+
+            seleccionados = []
+            for selector in SELECTORES.values():
+                await page.locator(selector).uncheck()
+            for opcion in opciones:
+                selector = SELECTORES.get(opcion)
+                if selector:
+                    await page.locator(selector).check()
+                    seleccionados.append(opcion)
+                else:
+                    _warn(f"Opción desconocida ignorada: '{opcion}'.")
+
+            if seleccionados:
+                _info(f"Tipo de operación seleccionado: {', '.join(seleccionados)}.")
             else:
-                _warn(f"No se detectó checkbox para el tipo de operación '{tipo_operacion}'.")
+                _info("Oficio de solo registro: sin tipo de operación, conforme a la clasificación.")
 
             await asyncio.sleep(0.5)
 
@@ -366,11 +393,11 @@ async def registro_alta_persona(
                         _warn(f"Aviso del sistema detectado: {texto_error_sistema}")
 
                         try:
-                            await page.wait_for_selector("#BTACEPTAR", timeout=5000)
+                            await page.wait_for_selector("#BTACEPTAR", timeout=5_000)
                             await page.click("#BTACEPTAR")
                         except Exception as e:
                             _warn(f"No se pudo clickear BTACEPTAR: {e}")
-                        break  # Salimos de inmediato al detectar y cerrar el error modal
+                        break
 
                     await asyncio.sleep(1)
             finally:
